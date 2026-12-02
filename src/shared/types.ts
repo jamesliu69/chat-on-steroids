@@ -471,6 +471,8 @@ export interface McpSettings {
    * OS-backed secret store; turning it off forgets them.
    */
   persistentUrls?: boolean;
+  /** Omit informational identity notices when unattributed calls are allowed. Off by default. */
+  suppressUnattributedNotices?: boolean;
 }
 
 export interface ArtifactSettings {
@@ -904,6 +906,8 @@ export function browserExtensionRequired(_config: Pick<Config, 'sessions' | 'mul
 }
 
 export interface AppState {
+  /** Main-owned display key. Optional for older state snapshots; never a profile identity. */
+  displayName?: 'Chat On Steroids' | 'Chat On Steroids (dev)';
   config: Config;
   status: ConnectionStatus;
   /**

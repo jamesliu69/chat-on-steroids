@@ -352,6 +352,12 @@ Paths in this section are repository-relative. Most mechanisms have `main`, `sha
 **Intent:** open a usable local workspace, restore accepted work consistently, and exit without
 leaving an invisible process, tool, writer or installer competing with the next launch.
 
+Display branding is presentation only. `src/main/app-brand.ts` owns the development predicate
+(`!app.isPackaged || COS_DEV_BRAND === '1'`) and composes the display label from
+`src/shared/app-brand-name.ts`. `state:get` adds optional `AppState.displayName`; the renderer
+uses that label, or the production base name for older snapshots. Do not derive app.name,
+appId, productName or userData from it. The macOS application menu keeps its native identity.
+
 The single-instance lock must be won before touching shared userData. The losing process marks
 itself quitting immediately; `app.quit()` alone does not stop module evaluation. Activation from
 second-instance/tray/Dock is gated until restore, CSP, permissions and IPC are ready. Once quit
@@ -1063,6 +1069,10 @@ with later tool results" promise, and `status` from such a caller with no family
 instead of the empty answer that suggests spawning.
 The Identity notice is present even without a pending repair timer. It names the tools that
 remain usable, reports actual results and forbids replaying successful work to repair identity.
+For standalone MCP clients, `mcp.suppressUnattributedNotices` (Settings → General → For developers,
+off by default) omits that informational notice when unattributed calls are allowed. It does
+not change attribution, tool permissions, errors, provisional Recording context or identity
+recovery notices.
 One process/recipient refusal is never a global edit/terminal refusal. Code-mode children inherit
 caller proof and recheck current permission settings; only the outer response carries notices.
 Windows observations are isolated per request and attach to the exact session on late proof.
@@ -1651,6 +1661,9 @@ running. For an exactly attributed launch, the process instance's exit promise r
 same canonical call UUID with exit time/code; numeric terminal-id reuse cannot retarget it.
 This revision neither drains output nor creates model work, a new tool call or a turn boundary.
 Legacy launches without exit evidence display `started`; never invent a retrospective success.
+An exec summary whose evidence says `running: false` with exit 0 carries `ended: true`; only then does the
+browser transcript show its `✓ <duration>` (#2239). A `✓ <duration>` without `ended` (recorded before the app kept
+that state, or with unknown process state) stays hidden there, since it may be a yield window.
 
 `env.ts` is the shared child-environment authority: Windows key names are case-insensitive,
 so use its accessors rather than creating both `Path` and `PATH`. Preserve inherited values.
@@ -2895,6 +2908,28 @@ each with its source and age; `src/main/usage-tool.ts` writes that text. Its ans
 **Intent:** make native ChatGPT observable and controllable for an exact authorized operation,
 while leaving ChatGPT's messages, model execution and account permissions with the provider.
 
+An existing account catalog at least one hour old (or future-dated) may be replaced by evidence
+already collected during the normal model selection for a fresh app-owned chat. No status poll,
+timer, tab opening, additional picker action or provider message is introduced. The optional
+`collectSelectionCatalog` flag on `/input/claim` enables the selection routine's observation
+callback only for an eligible fresh input. It collects available choices only when normal selection
+already enumerates all versions, never for an already-confirmed pair or an incomplete enumeration.
+A non-empty model-selection diagnostic `skippedVersions` means the enumeration is incomplete:
+selection may succeed on a readable version, but no opportunistic catalog observation is published.
+This does not change explicit discovery's `versions_skipped` behavior (#2305).
+Explicit catalog inspection stops and discards its observation when readiness or request lifetime
+is lost, including local tool activity. Cleanup still restores and closes the inspected picker while
+the original document, composer and picker remain owned, even after expiry; it never reopens a
+closed picker or acts on a replacement picker or after trusted user intervention. Failed restoration
+or closure, including a different model/effort after Escape, cannot publish a catalog.
+The optional `selectionCatalog` on the existing `desktop_input` Send authorization and `/input/claim`
+request carries that evidence only from the same owned document. The bridge accepts it only on a
+successful fresh-chat Send authorization by the chosen current companion, and rechecks catalog age
+and pending explicit discovery before replacing the last successful observation. Invalid evidence
+does not affect Send. Old companions ignore the optional flag. Saved data format is unchanged.
+An optional `selectionCatalogStatus` (`passive`, `picker_without_enumeration`, `incomplete`)
+on authorization records why an offered observation produced no complete catalog, without page text.
+
 A claimed message whose model or reasoning the native picker could not confirm fails as `desktop_input`
 `fail` with `error` in the page's language (`content_delivery_model_unconfirmed`) and `detail:
 'model-unconfirmed'`; `/input/fail` reads the code, not the words, to ask for the model list again
@@ -3136,8 +3171,18 @@ backend is statically imported by the module service worker: MV3 rejects dynamic
 Controller construction remains lazy and debugger-API-gated. Verify the production entry graph
 with `scripts/verify-browser-control-entry.mjs`; a replacement fixture worker cannot prove startup.
 Its 25-second RPCs are independent of the durable chat outbox: a dispatched action without a result
-is unconfirmed, never reissued. Browser-incarnation tab handles avoid guessing between browser
-profiles; multiple browsers require explicit selection. The MV3 custodian persists leases and
+is unconfirmed, never reissued. When a Goal or Loop run ends (switched off, or the helper says the goal is met) the app asks each
+connected browser, by the internal `browser_tabs` action `release-owned` that the tool schema does not offer a model, to release
+only that session's tab claims (#2286): nothing is closed, navigated, focused or scripted. It waits while a turn or a tool call
+still runs, and does nothing while a Compact & Resume holds the chat. Browser-incarnation tab handles avoid guessing between browser
+profiles; multiple browsers require explicit selection. Each entry of the `browser_tabs list` browsers
+list (`id`, `name`, `enabled`) also carries `host`: `cos` for the built-in browser, `browser` for an
+ordinary one, `unknown` when the extension build sent no usable `x-extension-host` (an older build). A
+tab list from one browser carries `browser: { id, name, host }`, also when it is the only one connected;
+the broker writes it from its own poll record, never from the extension's reply. `host` is discovery
+information on the same trust as the header the app already routes by (the extension reports it itself): it says
+which kind of browser an id belongs to, not who controls it, and it is not proof of ownership or a host
+generation (#482). The MV3 custodian persists leases and
 one pending result receipt in session storage. After worker reconstruction it renews debugger
 subscriptions; it does not auto-attach a debugger Chrome has cancelled. Detach/unpair/restart
 revoke custody. In-flight work cannot borrow a replacement lease.
@@ -3299,6 +3344,11 @@ result and three-argument callers; an optional fourth callback reports bounded p
 existing reads (no new UI operations). Bootstrap forwards them as optional `modelSelection` on
 `command_step` with the telemetry-only `step: model-diagnostic`. The bridge validates the strict
 identity/enum-only shape in `shared/model-selection-diagnostic.ts` for the redeemed command owner.
+A version of the picker that has no row to open (#2305: ChatGPT's older models sit in an "Older models"
+submenu) is skipped, not fatal: `selectModelSettings` and `inspectModelSettings` use the versions they could
+read, and name the others in the optional `skippedVersions` of the diagnostic (absent when none) and as the
+catalog observation's `error: 'versions_skipped'` beside its models. A model or effort found nowhere while a
+version was skipped is refused as `unreadable`, never as absent, and an effort is never rounded then.
 Unreadable reads retain the last observed pair/version. The service worker authorizes reports in
 the existing tab queue, but sends telemetry outside it: one HTTP flight and one coalesced successor
 per tab. It preserves attempt/final ordering and rechecks document, navigation and connection
@@ -4600,9 +4650,13 @@ answering, a non-empty editor, or no usable editor yet; re-reported when the rea
 older pages send `revival-waiting`), then
 `composer`, `model`, `composer-after-model`, `inserting`, `sending` from the redeeming page.
 Reports are fire-and-forget and advisory: they change no lease or outcome, a report from a page
-that does not own the command is ignored, and they never carry text, titles or addresses. One
-changes a deadline: a worker's `sending` gives its receipt `WORKER_SENDING_GRACE_MS` from that
-report (bounded), because a page that pressed Send may already have delivered the task (#1086).
+that does not own the command is ignored, and they never carry text, titles or addresses. Two
+change a worker's deadline. A later stage than the last reported one gives the ordinary
+`COMMAND_DEADLINE_MS` from that report, capped at `WORKER_BOOTSTRAP_LIMIT_MS`
+(`WORKER_REDEEM_MS` + `COMMAND_DEADLINE_MS`) from the invitation; a repeated stage moves nothing.
+`sending` gives its receipt `WORKER_SENDING_GRACE_MS` from that report, which is not capped at that
+limit, because a page that pressed Send may already have delivered the task (#1086). The reply to a
+report that moved the deadline carries `expiresAt`, which the page keeps if later than its own (#2270).
 Expiry names the last one, or whether the browser or the OS opened the chat and no
 page picked it up, so "did not report back in time" says where a start stopped (#882 worker-11).
 ChatGPT announcements over a page (2026-10-30: "Premium seats just got better" over a fresh chat
@@ -5449,6 +5503,12 @@ Past a `continued` end, a call of that request that *started*
 after the end is filed under the turn that began then, and the request's ownership moves there
 (`continuedRequestTurn` in `shared/chronology.ts`, live in `recordToolCall` and in the rebuild);
 a late result of a call that started before the end stays with the earlier turn (`turnOpenAt`).
+The shell reader (`fiber.js`, `shellTurnSource`) keeps the typed exchange id separate from
+the search index's slot key. If the search key differs from the typed exchange id, the
+mounted section's native key must identify that exchange or its opening user message;
+the search key must agree with the native key, be positional, or be absent. A positional
+key alone or a conflicting stable key is not proof of ownership. Shell sections are
+scanned individually so a repeated positional key cannot merge adjacent exchanges.
 Each shell turn descriptor names the user message that opened it (`question`, fiber.js
 `shellQuestion`); content.js sends it with `turn_trace`, and `writeTurnTrace` refuses an outline
 whose question differs from the turn's recorded question (`timelineTurns[turnId].questionId`), so
@@ -6517,7 +6577,8 @@ null and ChatGPT its own selection), `POST /v1/inputs/{id}/cancel`, and
 `POST /v1/sessions/{id}/stop` with `{ "turnId" }` from `live.activeTurnId`, which calls
 `stopSessionTurn` exactly as the Stop button does (Goal/Loop off, a 202 with the chat's `live`,
 409 `turn_not_running` when that answer is no longer running; the recorded `turn_end` is the proof
-it ended). They need a second switch, `controlApi.allowActions`, off by
+it ended. When the record holds the turn open and no browser holds the chat, `endUnreachableTurn` ends it
+as `stopped` in the record, since no page ever will, and the Stop's own cleanup follows, #2284). They need a second switch, `controlApi.allowActions`, off by
 default, which never outlives `enabled`: the config schema enforces it on load and on every write
 (`enabled:false` stores `allowActions:false`, and each field repairs on its own), and the settings
 merge mirrors it. Turning the API off revokes actions, and turning it back on leaves them off. The

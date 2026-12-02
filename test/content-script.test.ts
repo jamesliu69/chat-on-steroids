@@ -129,6 +129,8 @@ interface Hook {
   maybeSendGoalReply(): Promise<void>;
   /** How long a finished turn must hold still before the loop believes it. */
   GOAL_STABLE_MS: number;
+  /** The production deadline for stopping a turn or waiting for the source editor. */
+  INTERRUPT_WAIT_MS: number;
   emit(observation: Record<string, unknown>): void;
   flush(): Promise<void>;
   observe(): void;
@@ -578,6 +580,33 @@ describe('one synchronous page snapshot per observer turn', () => {
     expect(await live.runtimeMessage({ type: 'clf-model-catalog-state' })).toEqual({ ready: false, reason: 'picker_unreadable' });
     readable.mockResolvedValue(true);
     expect(await live.runtimeMessage({ type: 'clf-model-catalog-state' })).toEqual({ ready: true, reason: null });
+  });
+  it.each(['tools', 'expiry', 'draft', 'composer replaced', 'navigation'])('separates catalog inspection from cleanup ownership (%s)', async kind => {
+    live = await harness(undefined, { model_catalog: () => ({ ok: true }) });
+    await settle();
+    const expiresAt = live.window.Date.now() + 60_000;
+    const observations: boolean[][] = [];
+    const inspect = vi.spyOn(live.window.CLF_DOM, 'inspectModelSettings').mockImplementation(async (...args: unknown[]) => {
+      const [current, , cleanup] = args as [() => boolean, unknown, () => boolean];
+      observations.push([current(), cleanup()]);
+      if (kind === 'tools') {
+        live!.reply.set('activity', () => ({ ok: true, data: { entries: [], stream: [], pendingTools: 1 } }));
+        await live!.hook.pullActivity();
+      } else if (kind === 'expiry') live!.advance(60_001);
+      else if (kind === 'draft') live!.document.querySelector('#prompt-textarea')!.textContent = 'Unsent draft';
+      else if (kind === 'composer replaced') {
+        const composer = live!.document.querySelector('#prompt-textarea')!;
+        composer.replaceWith(composer.cloneNode(true));
+      } else live!.window.history.pushState(null, '', '/c/11111111-2222-3333-4444-555555555555');
+      observations.push([current(), cleanup()]);
+      // Even if a misbehaving adapter returns data, the interrupted page cannot publish it.
+      return [{ id: 'example', label: 'Example', efforts: ['high'] }];
+    });
+    expect(await live.runtimeMessage({ type: 'clf-model-catalog', nonce: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee', expiresAt })).toMatchObject({ ok: false });
+    expect(inspect).toHaveBeenCalledTimes(1);
+    expect(observations).toEqual([[true, true], [false, kind !== 'composer replaced' && kind !== 'navigation']]);
+    expect(live.sent.filter(message => message.type === 'model_catalog')).toEqual([]);
+    if (kind === 'tools') expect(await live.runtimeMessage({ type: 'clf-model-catalog-state' })).toMatchObject({ ready: false, reason: 'input_busy' });
   });
   it('permits closing only an exact idle document with no text or attachment draft', async () => {
     live = await harness();
@@ -3416,6 +3445,34 @@ describe('desktop input delivery and helper ownership', () => {
     // A rejected choice carries a code the app reads in any page language (2.1.47 round).
     if (!confirmed) expect(live.sent.find(message => message.type === 'desktop_input' && message.fail)?.detail).toBe('model-unconfirmed');
     expect(live.sent.filter(message => message.type === 'desktop_input' && message.ack)).toHaveLength(confirmed ? 1 : 0);
+  });
+
+  it.each(['fresh', 'existing', 'unrequested', 'failed', 'skipped'])('forwards catalog evidence only with its owned fresh Send (%s)', async kind => {
+    const fresh = kind !== 'existing';
+    const models = [{ id: 'gpt-example', label: 'GPT Example', efforts: ['high'] }];
+    live = await harness(fresh ? `https://chatgpt.com/?cos-input=${inputId}` : `https://chatgpt.com/c/${chatA}`, {
+      desktop_input: message => ({ ok: true, data: message.authorize || message.ack || message.fail ? { ok: true }
+        : { input: claimed({ model: 'gpt-example', reasoningEffort: 'high' }), collectSelectionCatalog: kind !== 'unrequested' } })
+    });
+    const selection = vi.fn(async (_model: string, _effort: string, _current: unknown, diagnostic?: (trace: unknown) => void, collect?: (models: unknown) => void) => {
+      if (kind === 'skipped') {
+        diagnostic?.({ phase: 'enumerate-version', outcome: 'pending' });
+        diagnostic?.({ phase: 'close', outcome: 'confirmed', skippedVersions: ['older'] });
+      } else collect?.(models);
+      return kind !== 'failed';
+    });
+    (live.window as any).CLF_DOM.selectModelSettings = selection;
+    live.document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => {
+      if (fresh) live!.dom.reconfigure({ url: `https://chatgpt.com/c/${chatA}` });
+      userTurn(live!.document, 'catalog-selection-user', text);
+      live!.document.querySelector('#prompt-textarea')!.textContent = '';
+      live!.hook.observe();
+    });
+    expect(await live.runtimeMessage({ type: 'clf-desktop-input', id: inputId, conversationId: fresh ? null : chatA })).toEqual({ ok: kind !== 'failed' });
+    const authorization = live.sent.find(message => message.type === 'desktop_input' && message.authorize);
+    expect(authorization?.selectionCatalog).toEqual(kind === 'fresh' ? models : undefined);
+    if (kind === 'skipped') expect(authorization?.selectionCatalogStatus).toBe('incomplete');
+    expect(selection.mock.calls[0]?.[4] !== undefined).toBe(fresh && kind !== 'unrequested');
   });
 
   it('preserves an attachment-only user draft and fails its owned input promptly without sending', async () => {
@@ -8322,6 +8379,37 @@ describe('the app-owned chronological stream', () => {
     expect(overwriteText(section)).toContain('✕ exit 1');
   });
 
+  it('shows the duration of a command whose recorded summary says it ended, and still hides an unmarked one (#2239)', async () => {
+    const endedActivity = () => ({
+      ok: true,
+      data: {
+        entries: [],
+        userAnchors: [{ seq: 0, time: 50, messageId: ownerMessageId }],
+        stream: [
+          { seq: 1, time: 100, kind: 'turn_start', turnId, agent: null },
+          { seq: 2, time: 110, kind: 'tool_call', turnId, agent: null, tool: 'exec_command', callId: 'ended-call',
+            requestId: 'wfr-ended-stream', outcome: 'ok', durationMs: 1200,
+            summary: { kind: 'run', tone: 'good', title: 'Ran quick check', metric: '✓ 1.2s', ended: true } },
+          { seq: 3, time: 120, kind: 'tool_call', turnId, agent: null, tool: 'exec_command', callId: 'old-call',
+            requestId: 'wfr-ended-stream', outcome: 'ok', durationMs: 10_000,
+            summary: { kind: 'run', tone: 'good', title: 'Ran older check', metric: '✓ 10.0s' } },
+          { seq: 4, time: 130, kind: 'tool_call', turnId, agent: null, tool: 'exec_command', callId: 'old-long-call',
+            requestId: 'wfr-ended-stream', outcome: 'ok', durationMs: 245_000,
+            summary: { kind: 'run', tone: 'good', title: 'Ran older long check', metric: '✓ 4m 5s' } }
+        ],
+        job: null
+      }
+    });
+    live = await harness(undefined, { activity: endedActivity });
+    renderingOn();
+    const section = ownedStreamTurn();
+    await bindFiberRequest(section, 'wfr-ended-stream', 'exec_command');
+    live.hook.renderStreams();
+    expect(overwriteText(section)).toContain('✓ 1.2s');
+    expect(overwriteText(section)).not.toContain('✓ 10.0s');
+    // The producer writes two units from one minute on; an unmarked one is just as ambiguous.
+    expect(overwriteText(section)).not.toContain('✓ 4m 5s');
+  });
   it('updates a background process in its existing stream row when its exit arrives', async () => {
     let completed = false;
     const processActivity = () => ({ ok: true, data: { entries: [], nextSince: completed ? 10 : 3,
@@ -16359,6 +16447,172 @@ describe('the Compact & resume control', () => {
     expect(live.document.querySelector('.clf-pill-text')!.textContent).toContain('clear the message box');
   });
 
+  it('sends an automatic handoff once after its permitted editor remounts', async () => {
+    const prompt = 'write the automatic handoff brief';
+    let restoreEditor = () => {};
+    live = await harness(undefined, {
+      activity: () => ({ ok: true, data: { entries: [], stream: [], nextSince: 0, pendingTools: 0, job: null } }),
+      compact: message => {
+        if (message.sourceAttempt) {
+          const detached = live!.document.querySelector('#prompt-textarea') as HTMLElement;
+          const marker = live!.document.createComment('editor remount');
+          restoreEditor = () => marker.replaceWith(detached);
+          expect(detached.textContent).toContain(prompt);
+          detached.replaceWith(marker);
+          return { ok: true, data: { allowed: true } };
+        }
+        if (message.sourceLost) return { ok: true, data: { aborted: true, job: null } };
+        return { ok: true, data: { started: true, token: 'audit-remount', prompt,
+          job: { sessionId: 'audit-session', stage: 'handoff-pending', automatic: true, busy: true, handoffId: null, error: null } } };
+      }
+    });
+    live.hook.injectControl();
+    const sends = watchSend(live.document);
+    // The harness normally fires all deadlines immediately. Keep only the editor
+    // wait deadline pending; let the test itself drive the DOM remount event.
+    const normalTimeout = live.window.setTimeout;
+    live.window.setTimeout = ((fn: TimerHandler, delay?: number, ...args: any[]) =>
+      delay === live!.hook.INTERRUPT_WAIT_MS ? 0 : normalTimeout(fn, delay, ...args)) as typeof live.window.setTimeout;
+    const compacting = live.hook.startCompact(true);
+    await vi.waitFor(() => expect(live!.sent.some(m => m.sourceAttempt)).toBe(true), { timeout: 10_000 });
+    restoreEditor();
+    await compacting;
+    expect(sends()).toBe(1);
+    expect(live.sent.filter(m => m.sourceAttempt)).toHaveLength(1);
+    expect(live.sent.filter(m => m.sourceDispatch)).toHaveLength(1);
+    expect(live.sent.some(m => m.sourceLost), 'editor remount must not retire the auto ticket').toBe(false);
+  });
+  it('reclaims a pre-dispatch automatic attempt when the page reloads during the editor-remount wait', async () => {
+    const prompt = 'write the automatic handoff brief';
+    const token = 'reload-during-remount';
+    let checkpoint = 'not-attempted';
+    const sentAcrossDocuments: Array<Record<string, any>> = [];
+    const replies = {
+      activity: () => ({ ok: true, data: { entries: [], stream: [], nextSince: 0, pendingTools: 0, job: null } }),
+      compact: (message: Record<string, any>) => {
+        if (message.sourceAttempt) {
+          expect(checkpoint).toBeOneOf(['not-attempted', 'attempted-unresolved']);
+          checkpoint = 'attempted-unresolved';
+          if (sentAcrossDocuments.filter(m => m.sourceAttempt).length === 0) {
+            live!.document.querySelector('#prompt-textarea')!.remove();
+          }
+          sentAcrossDocuments.push(message);
+          return { ok: true, data: { allowed: true, checkpoint: { state: checkpoint, messageId: null } } };
+        }
+        if (message.sourceDispatch) {
+          expect(checkpoint).toBe('attempted-unresolved');
+          checkpoint = 'dispatched-unresolved';
+          sentAcrossDocuments.push(message);
+          return { ok: true, data: { armed: true } };
+        }
+        if (message.sourceLost) sentAcrossDocuments.push(message);
+        return { ok: true, data: { started: true, token, prompt,
+          sourceSend: { state: checkpoint, messageId: null },
+          job: { sessionId: 'reload-session', stage: 'handoff-pending', automatic: true, busy: true,
+            sourceSend: { state: checkpoint, messageId: null }, handoffId: null, error: null } } };
+      }
+    };
+    live = await harness(undefined, replies);
+    live.hook.injectControl();
+    // Keep the editor-remount deadline pending until the first document disappears.
+    const first = live;
+    const originalTimeout = first.window.setTimeout;
+    first.window.setTimeout = ((fn: TimerHandler, delay?: number, ...args: any[]) =>
+      delay === first.hook.INTERRUPT_WAIT_MS ? 0 : originalTimeout(fn, delay, ...args)) as typeof first.window.setTimeout;
+    void first.hook.startCompact(true);
+    await vi.waitFor(() => expect(sentAcrossDocuments.filter(m => m.sourceAttempt)).toHaveLength(1), { timeout: 10_000 });
+    expect(checkpoint).toBe('attempted-unresolved');
+    expect(first.sent.some(m => m.sourceDispatch || m.sourceLost)).toBe(false);
+    first.close();
+
+    // The next document sees the durable WAL checkpoint, not an already-dispatched Send.
+    live = await harness(undefined, replies);
+    live.hook.injectControl();
+    const sends = watchSend(live.document);
+    await live.hook.startCompact(true);
+    expect(sentAcrossDocuments.filter(m => m.sourceAttempt)).toHaveLength(2);
+    expect(sentAcrossDocuments.filter(m => m.sourceDispatch)).toHaveLength(1);
+    expect(sentAcrossDocuments.some(m => m.sourceLost)).toBe(false);
+    expect(checkpoint).toBe('dispatched-unresolved');
+    expect(sends()).toBe(1);
+  });
+  it('preserves a user-edited draft after the permitted automatic handoff editor remounts', async () => {
+    const prompt = 'write the automatic handoff brief';
+    let restoreEditor = () => {};
+    live = await harness(undefined, {
+      activity: () => ({ ok: true, data: { entries: [], stream: [], nextSince: 0, pendingTools: 0, job: null } }),
+      compact: message => {
+        if (message.sourceAttempt) {
+          const detached = live!.document.querySelector('#prompt-textarea') as HTMLElement;
+          const marker = live!.document.createComment('editor remount');
+          detached.replaceWith(marker);
+          restoreEditor = () => { detached.textContent = 'my changed draft'; marker.replaceWith(detached); };
+          return { ok: true, data: { allowed: true } };
+        }
+        if (message.sourceLost) return { ok: true, data: { aborted: true, job: null } };
+        return { ok: true, data: { started: true, token: 'edited-remount', prompt,
+          job: { sessionId: 'edited-session', stage: 'handoff-pending', automatic: true, busy: true, handoffId: null, error: null } } };
+      }
+    });
+    live.hook.injectControl();
+    const sends = watchSend(live.document);
+    const normalTimeout = live.window.setTimeout;
+    live.window.setTimeout = ((fn: TimerHandler, delay?: number, ...args: any[]) =>
+      delay === live!.hook.INTERRUPT_WAIT_MS ? 0 : normalTimeout(fn, delay, ...args)) as typeof live.window.setTimeout;
+    const compacting = live.hook.startCompact(true);
+    await vi.waitFor(() => expect(live!.sent.some(m => m.sourceAttempt)).toBe(true), { timeout: 10_000 });
+    restoreEditor();
+    await compacting;
+    expect(composerText(live.document)).toBe('my changed draft');
+    expect(sends()).toBe(0);
+    expect(live.sent.some(m => m.sourceDispatch)).toBe(false);
+    expect(live.sent.filter(m => m.sourceLost)).toHaveLength(1);
+  });
+
+  it('keeps a pre-dispatch automatic ticket recoverable when the claimed editor never remounts', async () => {
+    const prompt = 'write the automatic handoff brief';
+    live = await harness(undefined, {
+      activity: () => ({ ok: true, data: { entries: [], stream: [], nextSince: 0, pendingTools: 0, job: null } }),
+      compact: message => {
+        if (message.sourceAttempt) {
+          live!.document.querySelector('#prompt-textarea')!.remove();
+          return { ok: true, data: { allowed: true } };
+        }
+        return { ok: true, data: { started: true, token: 'missing-remount', prompt,
+          job: { sessionId: 'missing-session', stage: 'handoff-pending', automatic: true, busy: true, handoffId: null, error: null } } };
+      }
+    });
+    live.hook.injectControl();
+    const sends = watchSend(live.document);
+    await live.hook.startCompact(true);
+    expect(sends()).toBe(0);
+    expect(live.sent.some(m => m.sourceDispatch)).toBe(false);
+    expect(live.sent.some(m => m.sourceLost)).toBe(false);
+    expect(live.document.querySelector('.clf-pill-text')!.textContent).toContain('message box changed');
+  });
+  it('does not insert an old handoff into a different chat after a source navigation', async () => {
+    const prompt = 'write the automatic handoff brief';
+    live = await harness(undefined, {
+      activity: () => ({ ok: true, data: { entries: [], stream: [], nextSince: 0, pendingTools: 0, job: null } }),
+      compact: message => {
+        if (message.sourceAttempt) {
+          live!.dom.reconfigure({ url: 'https://chatgpt.com/c/cccccccc-dddd-eeee-ffff-aaaaaaaaaaaa' });
+          const editor = live!.document.querySelector('#prompt-textarea')!;
+          editor.replaceWith(live!.document.createElement('div'));
+          return { ok: true, data: { allowed: true } };
+        }
+        return { ok: true, data: { started: true, token: 'navigated-remount', prompt,
+          job: { sessionId: 'navigated-session', stage: 'handoff-pending', automatic: true, busy: true, handoffId: null, error: null } } };
+      }
+    });
+    live.hook.injectControl();
+    const sends = watchSend(live.document);
+    await live.hook.startCompact(true);
+    expect(sends()).toBe(0);
+    expect(live.sent.some(m => m.sourceAttempt)).toBe(true);
+    expect(live.sent.some(m => m.sourceDispatch)).toBe(false);
+    expect(live.document.body.textContent).not.toContain(prompt);
+  });
   it('keeps an automatic ticket recoverable when the composer itself is transiently missing', async () => {
     const automaticJob = {
       sessionId: 's-auto-missing-composer',
@@ -18479,6 +18733,84 @@ describe('the fresh chat the app opened', () => {
     } finally {
       live.window.setTimeout = instantTimer;
     }
+  });
+
+  // #2270: the app moves a worker's deadline when its page reports a later stage, and says so in the reply. A
+  // page that kept the deadline it redeemed under gave up while the app still allowed it to run.
+  it.each([true, false])('takes the deadline the app grants for a later stage (granted=%s)', async granted => {
+    let release!: (value: unknown) => void;
+    const redeemed = new Promise(resolve => { release = resolve; });
+    const workerChat = '34343434-4545-4656-8787-909090909091';
+    let submitted = '';
+    live = await harness('https://chatgpt.com/?clf=cmd-stage-deadline', {
+      redeem: () => redeemed,
+      command_step: () => ({ ok: true, ...(granted ? { expiresAt: live!.window.Date.now() + 60_000 } : {}) }),
+      ack: () => ({ ok: true })
+    }, (document, dom) => {
+      document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => {
+        submitted = composerText(document);
+        dom.reconfigure({ url: `https://chatgpt.com/c/${workerChat}` });
+        userTurn(document, 'stage-deadline-user', 'Worker task after a slow model step', { sent: false });
+      });
+    });
+    // The page's waits run a hundred times faster than the clock, so a slow page fits in a test.
+    const instantTimer = live.window.setTimeout;
+    live.window.setTimeout = ((fn: () => void, ms?: number) => globalThis.setTimeout(fn, Math.max(1, Number(ms ?? 0) / 100))) as unknown as typeof live.window.setTimeout;
+    (live.window as any).CLF_DOM.selectModelSettings = vi.fn(async () => {
+      // The composer remounts after the model step, as it does on a slow page; the page waits for it
+      // for as long as its deadline allows. The picker takes a moment, so the app's reply to the model
+      // step has reached the page by the time it is done.
+      await new Promise(resolve => globalThis.setTimeout(resolve, 50));
+      const old = live!.document.querySelector('#prompt-textarea')!;
+      const parent = old.parentElement!;
+      const replacement = old.cloneNode(true);
+      old.remove();
+      globalThis.setTimeout(() => parent.prepend(replacement), 300);
+      return true;
+    });
+    try {
+      release({ ok: true, command: { id: 'cmd-stage-deadline', type: 'worker', text: 'Worker task after a slow model step',
+        agent: 'worker-1', model: 'gpt-5.6-sol', reasoningEffort: 'high', expiresAt: live.window.Date.now() + 1_000 } });
+      await vi.waitFor(() => expect(live!.sent.filter((message) => message.type === 'ack')).toContainEqual(expect.objectContaining({
+        id: 'cmd-stage-deadline', status: granted ? 'sent' : 'failed' })), { timeout: 10_000, interval: 20 });
+      expect(submitted === 'Worker task after a slow model step').toBe(granted);
+    } finally { live.window.setTimeout = instantTimer; }
+  });
+
+  // CodeRabbit on #2300: the first composer wait fixed its bound when it began, so a composer that showed up after
+  // that bound failed the bootstrap although the app had just granted more time with the `composer` stage report.
+  it.each([true, false])('waits for a late composer up to the deadline the composer stage was granted (granted=%s)', async granted => {
+    let release!: (value: unknown) => void;
+    const redeemed = new Promise(resolve => { release = resolve; });
+    const workerChat = '35353535-4545-4656-8787-909090909092';
+    let submitted = '';
+    live = await harness('https://chatgpt.com/?clf=cmd-late-composer', {
+      redeem: () => redeemed,
+      command_step: () => ({ ok: true, ...(granted ? { expiresAt: live!.window.Date.now() + 60_000 } : {}) }),
+      ack: () => ({ ok: true })
+    }, (document, dom) => {
+      document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => {
+        submitted = composerText(document);
+        dom.reconfigure({ url: `https://chatgpt.com/c/${workerChat}` });
+        userTurn(document, 'late-composer-user', 'Worker task for a late composer', { sent: false });
+      });
+    });
+    // The page's waits run a hundred times faster than the clock, so a slow page fits in a test.
+    const instantTimer = live.window.setTimeout;
+    live.window.setTimeout = ((fn: () => void, ms?: number) => globalThis.setTimeout(fn, Math.max(1, Number(ms ?? 0) / 100))) as unknown as typeof live.window.setTimeout;
+    const editor = live.document.querySelector('#prompt-textarea')!;
+    const parent = editor.parentElement!;
+    editor.remove();
+    try {
+      // The first bound is about 10 s of page time (100 ms here); the composer comes at 150 ms, inside what the
+      // `composer` report grants (about 40 s) and past what the page redeemed with.
+      release({ ok: true, command: { id: 'cmd-late-composer', type: 'worker', text: 'Worker task for a late composer',
+        agent: 'worker-1', expiresAt: live.window.Date.now() + 30_000 } });
+      globalThis.setTimeout(() => parent.prepend(editor), 150);
+      await vi.waitFor(() => expect(live!.sent.filter((message) => message.type === 'ack')).toContainEqual(expect.objectContaining({
+        id: 'cmd-late-composer', status: granted ? 'sent' : 'failed' })), { timeout: 10_000, interval: 20 });
+      expect(submitted === 'Worker task for a late composer').toBe(granted);
+    } finally { live.window.setTimeout = instantTimer; }
   });
 
   it('keeps waiting past the old 12s post-picker cutoff while the redeemed worker lease is live', async () => {
@@ -23205,6 +23537,98 @@ describe('the goal loop', () => {
     await settle();
     expect(sendsAfterReload()).toBe(0);
     expect(ackAttempts).toBeGreaterThanOrEqual(2);
+  });
+
+  it('still drafts for a short answer that ends while the message it answers is being acknowledged (#2283)', async () => {
+    // 2026-11-25: the Continue was delivered and the answer, six seconds long and without a tool call,
+    // ended before the page had finished telling the app. The end was refused because the page was
+    // still busy with the previous draft, nothing looked at that answer again, and the chat stayed on
+    // "Answer settling" for eight hours.
+    let draft: unknown = null, release!: () => void, ackCalls = 0;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    live = await harness(`https://chatgpt.com/c/${CHAT}`, {
+      ...goalReplies(),
+      activity: () => feed(draft)(),
+      goal_ack: () => {
+        ackCalls += 1;
+        if (ackCalls > 1) { draft = null; return { ok: true, data: { acknowledged: true } }; }
+        return held.then(() => { draft = null; return { ok: true, data: { acknowledged: true } }; });
+      }
+    }, document => {
+      document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => {
+        document.querySelector('#prompt-textarea')!.replaceChildren();
+      });
+    });
+    draft = readyDraft('keep going');
+    const pulling = live.hook.pullActivity();
+    await settle();
+    expect(ackCalls).toBe(1);
+
+    await answerATurn(live, 'done');
+    expect(drafts(live), 'refused while the page is still acknowledging the previous draft').toHaveLength(0);
+
+    release();
+    await pulling;
+    await settle(800);
+    expect(drafts(live)).toHaveLength(1);
+  });
+
+  it.each(['a newer generation ends without an answer', 'the tab leaves the chat for a new one'])('does not replay a kept Goal turn when %s (#2283)', async change => {
+    let draft: unknown = null, release!: () => void, ackCalls = 0;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    live = await harness(`https://chatgpt.com/c/${CHAT}`, {
+      ...goalReplies(),
+      activity: () => feed(draft)(),
+      goal_ack: () => {
+        ackCalls += 1;
+        if (ackCalls > 1) { draft = null; return { ok: true, data: { acknowledged: true } }; }
+        return held.then(() => { draft = null; return { ok: true, data: { acknowledged: true } }; });
+      }
+    }, document => {
+      document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => {
+        document.querySelector('#prompt-textarea')!.replaceChildren();
+      });
+    });
+    draft = readyDraft('keep going');
+    const pulling = live.hook.pullActivity();
+    await settle();
+    await answerATurn(live, 'done');
+    if (change.startsWith('a newer')) await answerATurn(live, 'Something went wrong while generating the response.');
+    else live.dom.reconfigure({ url: 'https://chatgpt.com/' });
+    release();
+    await pulling;
+    await settle(800);
+    expect(drafts(live)).toHaveLength(0);
+  });
+
+  it('still drafts for an answer that ends while a continuation that work overtook is being given back (#2283)', async () => {
+    let draft: ReturnType<typeof readyDraft> | null = null, pendingTools = 0, release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    live = await harness(`https://chatgpt.com/c/${CHAT}`, {
+      ...goalReplies(),
+      activity: () => {
+        const value = feed(draft)();
+        return { ...value, data: { ...value.data, pendingTools } };
+      },
+      goal_ack: () => held.then(() => {
+        draft = null;
+        return { ok: true, data: { acknowledged: false, deferred: true, listenUntil: Date.now() + 120_000 } };
+      })
+    }, () => undefined, false, true);
+    pendingTools = 1;
+    draft = readyDraft('This stale continuation must never be sent');
+    const pulling = live.hook.pullActivity();
+    await settle();
+    expect(acks(live)).toHaveLength(1);
+
+    pendingTools = 0;
+    await answerATurn(live, 'done');
+    expect(drafts(live), 'refused while the page is still giving the continuation back').toHaveLength(0);
+
+    release();
+    await pulling;
+    await settle(800);
+    expect(drafts(live)).toHaveLength(1);
   });
 
   /**

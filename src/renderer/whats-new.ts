@@ -14,6 +14,33 @@ interface Highlight { icon: string; title: () => string; text: () => string }
 interface Release { lead: () => string; highlights: Highlight[] }
 
 const RELEASES: Readonly<Record<string, Release>> = {
+  '2.1.58': {
+    lead: () => t("Answers recorded again on ChatGPT's new layout, queues that release sooner, endless reloads stopped, and Electron 45."),
+    highlights: [
+      { icon: 'i-retry', title: () => t("Answers recorded again"), text: () => t("Pages with ChatGPT's new layout no longer hide answers from the app, and Compact & Resume finishes again.") },
+      { icon: 'i-stop', title: () => t("Queues release sooner"), text: () => t("A message waiting behind a stuck or given-up turn goes out once nothing is working.") },
+      { icon: 'i-agents', title: () => t("Goal and Loop let go"), text: () => t("A finished Goal or Loop run frees its browser tabs, and Goal no longer ends while the plan has open steps.") },
+      { icon: 'i-gear', title: () => t("A newer browser engine"), text: () => t("The built-in browser now runs on Electron 45 (Chromium 156).") }
+    ]
+  },
+  '2.1.57': {
+    lead: () => t("Linux windows that stay reachable, file names that stay whole, uploads that no longer stick, and commands that say how they ended."),
+    highlights: [
+      { icon: 'i-folder', title: () => t("Files keep their names"), text: () => t("A backslash in a file name is kept on macOS and Linux, and one unreadable name no longer empties the Git panel.") },
+      { icon: 'i-retry', title: () => t("Uploads no longer stick"), text: () => t("A message goes out when ChatGPT renames an uploaded file, for example to report(1).md.") },
+      { icon: 'i-lock', title: () => t("Linux keeps the app reachable"), text: () => t("Closing the window on a desktop without a tray minimizes it instead of hiding it.") },
+      { icon: 'i-terminal', title: () => t("Commands say how they ended"), text: () => t("A command killed by a signal now reports 128 plus the signal number.") }
+    ]
+  },
+  '2.1.56': {
+    lead: () => t("Stuck turns you can end, Goal chats that don't stall, a steadier model choice, and long recordings that open fast."),
+    highlights: [
+      { icon: 'i-stop', title: () => t("Stop ends a stuck turn"), text: () => t("A Stop for a turn no browser page holds now ends it, so queued messages go out again.") },
+      { icon: 'i-agents', title: () => t("Goal chats don't stall"), text: () => t("A short answer that ends while Goal is still sending its last message now gets its next message.") },
+      { icon: 'i-gear', title: () => t("A steadier model choice"), text: () => t("A reasoning level you ask for opens the chat directly, and a native Enter that already set it counts.") },
+      { icon: 'i-bolt', title: () => t("Long recordings open fast"), text: () => t("A very long chat's recording opens in under a second, not minutes, and no line is dropped.") }
+    ]
+  },
   '2.1.55': {
     lead: () => t("Restore a turn's edited files, manage Skills from their cards, free storage per chat, and safer saves after a crash."),
     highlights: [
