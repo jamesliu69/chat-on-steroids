@@ -1,6 +1,6 @@
 // @ts-expect-error The target planner is a plain Node script without type declarations.
 import { releaseTargets } from '../scripts/release-targets.mjs';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
@@ -16,6 +16,8 @@ import { assertReleaseAbsent } from '../scripts/check-release-absent.mjs';
 import { assertCurrentTunnelRelease } from '../scripts/verify-current-tunnel.mjs';
 // @ts-ignore Build scripts are intentionally plain ESM JavaScript.
 import * as macOSAuditUtils from '../scripts/macos-audit-utils.mjs';
+// @ts-expect-error 發布檔案校驗腳本使用 ESM JavaScript，未宣告 TypeScript 型別。
+import { RELEASE_FILES } from '../scripts/verify-release-assets.mjs';
 const { RIPGREP, TUNNEL_CLIENT } = packagingVersions;
 const {
   assertCompatibleMacOSDeploymentTargets,
@@ -184,154 +186,19 @@ describe('cross-platform packaging targets', () => {
     expect(icons).toContain("'installerSidebar.bmp'");
   });
 
-  it('builds canaries only for the targets most installs use, and releases for all of them', () => {
-    expect(releaseTargets('common').include.map((target: { name: string }) => target.name)).toEqual(['Windows x64', 'macOS arm64', 'Linux x64']);
-    expect(releaseTargets('common').files).toEqual(['Chat-On-Steroids-Setup-x64.exe', 'Chat-On-Steroids-Portable-x64.exe', 'Chat-On-Steroids-macOS-arm64.dmg',
+  it('plans the three common release targets and their shared archives', () => {
+    const { include, files } = releaseTargets('common');
+    expect(include.map((target: { name: string }) => target.name)).toEqual(['Windows x64', 'macOS arm64', 'Linux x64']);
+    expect(files).toEqual(['Chat-On-Steroids-Setup-x64.exe', 'Chat-On-Steroids-Portable-x64.exe', 'Chat-On-Steroids-macOS-arm64.dmg',
       'Chat-On-Steroids-macOS-arm64.zip', 'Chat-On-Steroids-Linux-x64.AppImage', 'Chat-On-Steroids-Linux-x64.deb',
       'Chat-On-Steroids-Extension.zip', 'Chat-On-Steroids-Native-Sources.tar.gz']);
-    expect(() => releaseTargets('some')).toThrow();
-    const canary = yamlFile('.github/workflows/canary.yml');
-    expect(canary.jobs.candidate.with).toEqual({ platforms: 'common' });
-    // Built after every app-relevant push to main, and a running canary is never cancelled
-    // halfway through replacing the previous one.
-    expect(canary.on.push).toMatchObject({ branches: ['main'] });
-    expect(canary.on.push['paths-ignore']).toEqual(expect.arrayContaining(['docs/**', 'test/**']));
-    expect(canary.on).toHaveProperty('workflow_dispatch');
-    expect(canary.concurrency).toEqual({ group: 'canary', 'cancel-in-progress': false });
-    // A stable release passes nothing, which is `all`.
-    expect(yamlFile('.github/workflows/publish.yml').jobs.candidate?.with?.platforms).toBeUndefined();
   });
 
-  it('publishes a canary checksum manifest that names only attached canary assets', () => {
-    const canary = yamlFile('.github/workflows/canary.yml');
-    const steps = canary.jobs.publish.steps as Array<Record<string, any>>;
-    const reverify = steps.find((step) => step.name === 'Re-verify the checksums');
-    const narrow = steps.find((step) => step.name === 'Limit checksums to published canary assets');
-    const publish = steps.find((step) => step.name === 'Replace the canary prerelease');
-
-    expect(reverify?.run).toContain('sha256sum -c SHA256SUMS.txt');
-    expect(narrow?.['working-directory']).toBe('publish');
-    expect(narrow?.run).toContain('Chat-On-Steroids-Native-Sources.tar.gz');
-    expect(narrow?.run).toContain('SHA256SUMS.txt');
-    expect(narrow?.run).toContain('SHA256SUMS.canary.txt');
-    expect(publish?.run).toContain("! -name '*Native-Sources*'");
-    expect(steps.indexOf(narrow!)).toBeGreaterThan(steps.indexOf(reverify!));
-    expect(steps.indexOf(narrow!)).toBeLessThan(steps.indexOf(publish!));
+  it('rejects unsupported release target selections', () => {
+    expect(() => releaseTargets('some')).toThrow(/platforms must be all or common/);
   });
 
-  it('skips a stale canary run before staging a replacement', () => {
-    const canary = yamlFile('.github/workflows/canary.yml');
-    const steps = canary.jobs.publish.steps as Array<Record<string, any>>;
-    const publish = steps.find((step) => step.name === 'Replace the canary prerelease');
-    const script = String(publish?.run ?? '');
-
-    const headCheck = script.indexOf('gh api "repos/${GITHUB_REPOSITORY}/commits/main" --jq .sha');
-    const stagingTag = script.indexOf('staging_tag="canary-staging-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"');
-    const draftCreate = script.indexOf('gh api --method POST "repos/${GITHUB_REPOSITORY}/releases"');
-    expect(headCheck).toBeGreaterThanOrEqual(0);
-    expect(stagingTag).toBeGreaterThan(headCheck);
-    expect(draftCreate).toBeGreaterThan(stagingTag);
-    expect(script).toContain('if [ "$GITHUB_SHA" != "$main_sha" ]; then');
-    expect(script).toContain('Skipping stale canary run');
-    expect(script).toContain('exit 0');
-    expect(script).toContain('-f tag_name="$staging_tag"');
-    expect(script).toContain('-F draft=true');
-    expect(script).not.toContain('git ls-remote --exit-code origin refs/heads/main');
-  });
-
-  it('verifies a temporary draft before swapping the fixed canary tag', () => {
-    const canary = yamlFile('.github/workflows/canary.yml');
-    const steps = canary.jobs.publish.steps as Array<Record<string, any>>;
-    const publish = steps.find((step) => step.name === 'Replace the canary prerelease');
-    const script = String(publish?.run ?? '');
-
-    const headChecks = [...script.matchAll(/gh api "repos\/\$\{GITHUB_REPOSITORY\}\/commits\/main" --jq \.sha/g)]
-      .map((match) => match.index ?? -1);
-    const createDraft = script.indexOf('gh api --method POST "repos/${GITHUB_REPOSITORY}/releases"');
-    const verifyAssets = script.indexOf('diff -u expected-canary-assets.txt actual-canary-assets.txt');
-    const verifyDigests = script.indexOf('diff -u expected-canary-digests.txt actual-canary-digests.txt');
-    const swapStarted = script.indexOf('swap_started=true');
-    const deleteOld = script.indexOf('gh release delete canary --yes');
-    const repointTag = script.indexOf('git/refs/tags/canary');
-    const publishDraft = script.lastIndexOf('gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${draft_id}"');
-    const markPromoted = script.indexOf('staging_promoted=true');
-    const verifyFixed = script.indexOf('gh release view canary --json');
-
-    expect(headChecks).toHaveLength(2);
-    const firstHeadCheck = headChecks[0]!;
-    const secondHeadCheck = headChecks[1]!;
-    expect(createDraft).toBeGreaterThan(firstHeadCheck);
-    expect(verifyAssets).toBeGreaterThan(createDraft);
-    expect(verifyDigests).toBeGreaterThan(verifyAssets);
-    expect(secondHeadCheck).toBeGreaterThan(verifyDigests);
-    expect(swapStarted).toBeGreaterThan(secondHeadCheck);
-    expect(deleteOld).toBeGreaterThan(secondHeadCheck);
-    expect(deleteOld).toBeGreaterThan(swapStarted);
-    expect(repointTag).toBeGreaterThan(deleteOld);
-    expect(publishDraft).toBeGreaterThan(repointTag);
-    expect(markPromoted).toBeGreaterThan(publishDraft);
-    expect(verifyFixed).toBeGreaterThan(markPromoted);
-    expect(script).toContain('-F draft=true');
-    expect(script).toContain('-f target_commitish="$GITHUB_SHA"');
-    expect(script).toContain('-f tag_name=canary');
-    expect(script).toContain('-F draft=false');
-    expect(script).toContain('-F prerelease=true');
-    expect(script).toContain('releases/${draft_id}/assets?name=${name}');
-    expect(script).toContain('/releases/download/canary/');
-    expect(script).not.toContain('candidate_tag="canary-${GITHUB_SHA}"');
-    expect(script).not.toContain('--clobber');
-  });
-
-  it('fails closed on canary existence-probe errors and cleans temporary state', () => {
-    const canary = yamlFile('.github/workflows/canary.yml');
-    const steps = canary.jobs.publish.steps as Array<Record<string, any>>;
-    const publish = steps.find((step) => step.name === 'Replace the canary prerelease');
-    const script = String(publish?.run ?? '');
-
-    const secondHeadCheck = script.lastIndexOf('gh api "repos/${GITHUB_REPOSITORY}/commits/main" --jq .sha');
-    const releaseProbe = script.indexOf('canary_release_status="$(github_get_status', secondHeadCheck);
-    const refProbe = script.indexOf('canary_ref_status="$(github_get_status', secondHeadCheck);
-    const deleteOld = script.indexOf('gh release delete canary --yes');
-    expect(releaseProbe).toBeGreaterThan(secondHeadCheck);
-    expect(refProbe).toBeGreaterThan(releaseProbe);
-    expect(deleteOld).toBeGreaterThan(refProbe);
-    expect(script).toContain("case \"$status\" in");
-    expect(script).toContain('200|404) printf');
-    expect(script).toContain('Unexpected GitHub API status');
-    expect(script).toContain('curl transport failed');
-    expect(script).toContain('if [ "$canary_release_status" = "200" ]; then');
-    expect(script).toContain('if [ "$canary_ref_status" = "200" ]; then');
-    expect(script).toContain('trap cleanup_staging EXIT');
-    expect(script).toContain('cleanup_staging_ref');
-    expect(script).toContain('gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/${draft_id}"');
-    expect(script).toContain('[ "$swap_started" != "true" ]');
-    expect(script).toContain('gh release delete canary --yes');
-    expect(script).not.toContain('gh release delete canary --cleanup-tag');
-    expect(script).not.toContain('if gh release view canary');
-    expect(script).not.toContain('if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/canary"');
-  });
-
-  it('keeps every input required by the pinned first-interaction action without restoring PR events', () => {
-    const welcome = yamlFile('.github/workflows/welcome.yml');
-    const steps = welcome.jobs.welcome.steps as Array<Record<string, any>>;
-    const firstInteraction = steps.find((step) => step.uses === 'actions/first-interaction@1c4688942c71f71d4f5502a26ea67c331730fa4d');
-
-    expect(firstInteraction).toBeTruthy();
-    expect(String(firstInteraction?.with?.issue_message ?? '').trim()).not.toBe('');
-    expect(String(firstInteraction?.with?.pr_message ?? '').trim()).not.toBe('');
-    expect(welcome.on).toHaveProperty('issues');
-    expect(welcome.on).not.toHaveProperty('pull_request_target');
-    // The bug form requires versions, OS and the diagnostics report, and the intake check names
-    // anything missing (#1527); the welcome asking again read as a second, different list (#1534, #1540).
-    expect(String(firstInteraction?.with?.issue_message)).not.toMatch(/versions|steps that lead/i);
-  });
-
-  it('assembles every platform artifact in the reusable release workflow', () => {
-    const workflow = readFileSync(path.join(root, '.github', 'workflows', 'release.yml'), 'utf8');
-    const parsed = yamlFile('.github/workflows/release.yml');
-    // The matrix comes from the plan job, which reads .github/release-targets.json.
-    expect(parsed.jobs.package.strategy.matrix.include).toBe('${{ fromJSON(needs.plan.outputs.include) }}');
-    expect(parsed.jobs.plan.steps.at(-1).run).toBe('node scripts/release-targets.mjs "$PLATFORMS"');
+  it('plans package scripts and artifacts for all six release targets', () => {
     const matrix = releaseTargets('all').include;
     expect(matrix).toHaveLength(6);
     expect(matrix).toEqual([
@@ -366,41 +233,9 @@ describe('cross-platform packaging targets', () => {
         files: 'release/Chat-On-Steroids-Linux-arm64.AppImage\nrelease/Chat-On-Steroids-Linux-arm64.deb'
       }
     ]);
-    expect(parsed.jobs.package['runs-on']).toBe('${{ matrix.runner }}');
-    expect(workflow).toContain('name: chat-on-steroids-candidate-${{ github.run_id }}');
-    expect(workflow).toContain('name: Package Windows portable executable');
-    expect(workflow).toContain('--win portable --${{ matrix.arch }} --publish never');
-    expect(workflow).toContain('Chat-On-Steroids-Portable-${{ matrix.arch }}.exe');
-    expect(workflow).not.toContain('Package Firefox extension groundwork');
-    expect(workflow).not.toContain('npm run extension:firefox:stage');
-    expect(workflow).not.toContain('Chat-On-Steroids-Firefox.zip');
-    expect(workflow).toContain('Install generated DEB on target distro');
-    expect(workflow).toContain('Launch installed DEB normally under Xvfb');
-    expect(workflow).toContain('CLF_DEBUG=1 timeout --signal=TERM --kill-after=5s 12s xvfb-run -a /usr/bin/chat-on-steroids');
-    expect(workflow).toContain('Execute generated static-runtime AppImage');
-    expect(workflow).toContain('Verify generated macOS archives');
-    expect(workflow).toContain('hdiutil verify "$dmg"');
-    expect(workflow).toContain('codesign --display --verbose=4 "$dmg" >dmg-codesign.log 2>&1');
-    expect(workflow).toContain('dmg_codesign_status=$?');
-    expect(workflow).toContain("grep -Eqi 'code object is not signed( at all)?' dmg-codesign.log");
-    expect(workflow).toContain('test -L "$mount_dir/Applications"');
-    expect(workflow).toContain('test "$(readlink "$mount_dir/Applications")" = /Applications');
-    expect(workflow).toContain('ditto -x -k "$zip" "$zip_dir"');
-    expect(workflow).toContain("node scripts/smoke-macos-bundle.mjs '${{ matrix.arch }}' \"$mount_dir/Chat On Steroids.app\"");
-    expect(workflow).toContain("node scripts/smoke-macos-bundle.mjs '${{ matrix.arch }}' \"$zip_dir/Chat On Steroids.app\"");
-    expect(workflow).toContain('Audit packaged macOS bundle metadata and Mach-O payloads');
-    expect(workflow).toContain('node scripts/smoke-macos-bundle.mjs ${{ matrix.arch }}');
-    expect(workflow).toContain('Launch packaged macOS app normally');
-    expect(workflow).toContain('node scripts/smoke-macos-gui.mjs ${{ matrix.arch }}');
-    expect(workflow).toContain('architecture: ${{ matrix.arch }}');
+  });
 
-    const macGui = workflow.slice(
-      workflow.indexOf('      - name: Launch packaged macOS app normally'),
-      workflow.indexOf('      - name: Install generated DEB on target distro')
-    );
-    expect(macGui).toContain('node scripts/smoke-macos-gui.mjs ${{ matrix.arch }}');
-    expect(macGui).not.toContain('ELECTRON_RUN_AS_NODE');
-
+  it('checks normal macOS GUI startup and terminates the smoke-test process', () => {
     const macGuiScript = readFileSync(path.join(root, 'scripts', 'smoke-macos-gui.mjs'), 'utf8');
     expect(macGuiScript).toContain("CLF_DEBUG: '1'");
     expect(macGuiScript).toContain("output.includes('[info] app started')");
@@ -413,58 +248,6 @@ describe('cross-platform packaging targets', () => {
     expect(macGuiScript).toContain("child.kill('SIGTERM')");
     expect(macGuiScript).toContain("child.kill('SIGKILL')");
     expect(macGuiScript).not.toContain('ELECTRON_RUN_AS_NODE');
-
-    const debGui = workflow.slice(
-      workflow.indexOf('      - name: Launch installed DEB normally under Xvfb'),
-      workflow.indexOf('      - name: Execute generated static-runtime AppImage')
-    );
-    expect(workflow).toContain('sudo apt-get install -y --no-install-recommends xvfb xauth');
-    expect(workflow).toContain("grep -Fxq 'Name=Chat On Steroids' \"$desktop\"");
-    expect(workflow).toContain("grep -Fxq 'Icon=chat-on-steroids' \"$desktop\"");
-    expect(debGui).toContain('deb_smoke_root="$(mktemp -d)"');
-    // Same shape the AppImage smoke below is held to: the teardown may retry, and may fail,
-    // but it may never decide the step. Only the assertions under it do that.
-    expect(debGui).toContain('cleanup_path_with_retries()');
-    expect(debGui).toContain("trap 'cleanup_path_with_retries \"$deb_smoke_root\"' EXIT");
-    expect(debGui).toContain('rm -rf "$target" 2>/dev/null || true');
-    expect(debGui).toContain('HOME="$deb_smoke_root/home"');
-    expect(debGui).toContain('XDG_CONFIG_HOME="$deb_smoke_root/config"');
-    expect(debGui).toContain('XDG_CACHE_HOME="$deb_smoke_root/cache"');
-    expect(debGui).toContain('XDG_DATA_HOME="$deb_smoke_root/data"');
-    expect(debGui).toContain('XDG_STATE_HOME="$deb_smoke_root/state"');
-    expect(debGui).toContain('xvfb-run -a /usr/bin/chat-on-steroids');
-    expect(debGui).toContain('--kill-after=5s 12s');
-    expect(debGui).toContain("grep -Fq '[info] app started' deb-gui.log");
-    expect(debGui).toContain("grep -Fq '[info] window loaded' deb-gui.log");
-    expect(debGui).toContain("grep -Fq '[info] renderer state ready' deb-gui.log");
-    expect(debGui).toContain("grep -Fq '[error] window failed to load' deb-gui.log");
-    expect(debGui).toContain("grep -Fq '[error] renderer:' deb-gui.log");
-    expect(debGui).not.toContain('ELECTRON_RUN_AS_NODE');
-
-    const appImageGui = workflow.slice(
-      workflow.indexOf('      - name: Execute generated static-runtime AppImage'),
-      workflow.indexOf('      - name: Upload package artifacts')
-    );
-    expect(appImageGui).toContain('xvfb-run -a "$appimage"');
-    expect(appImageGui).toContain('normal_smoke_root="$(mktemp -d)"');
-    expect(appImageGui).toContain('fallback_smoke_root="$(mktemp -d)"');
-    expect(appImageGui).toContain('rm -rf "$fake_bin" "$normal_smoke_root" "$fallback_smoke_root"');
-    expect(appImageGui).toContain('HOME="$smoke_root/home"');
-    expect(appImageGui).toContain('XDG_CONFIG_HOME="$smoke_root/config"');
-    expect(appImageGui).toContain('XDG_CACHE_HOME="$smoke_root/cache"');
-    expect(appImageGui).toContain('XDG_DATA_HOME="$smoke_root/data"');
-    expect(appImageGui).toContain('XDG_STATE_HOME="$smoke_root/state"');
-    expect(appImageGui).toContain("printf '#!/bin/sh\\nexit 1\\n' > \"$fake_bin/unshare\"");
-    expect(appImageGui).toContain('PATH="$launch_path"');
-    expect(appImageGui).toContain('CLF_DEBUG=1 timeout --signal=TERM --kill-after=5s 12s xvfb-run -a "$appimage" >"$log"');
-    expect(appImageGui).toContain("grep -Fq '[info] app started' \"$log\"");
-    expect(appImageGui).toContain("grep -Fq '[info] window loaded' \"$log\"");
-    expect(appImageGui).toContain("grep -Fq '[info] renderer state ready' \"$log\"");
-    expect(appImageGui).toContain("grep -Fq '[error] window failed to load' \"$log\"");
-    expect(appImageGui).toContain("grep -Fq '[error] renderer:' \"$log\"");
-    expect(appImageGui).toContain('run_appimage_smoke normal "$normal_smoke_root" "$PATH" appimage-normal-gui.log');
-    expect(appImageGui).toContain('run_appimage_smoke forced-fallback "$fallback_smoke_root" "$fake_bin:$PATH" appimage-fallback-gui.log');
-    expect(appImageGui.replace(/^\s*#.*$/gm, '')).not.toContain('ELECTRON_RUN_AS_NODE');
   });
 
   it('only reports renderer readiness after the initial state snapshot has completed', () => {
@@ -555,37 +338,16 @@ describe('cross-platform packaging targets', () => {
     expect(pkg.desktopName).toBe('com.chatonsteroids.app.desktop');
     expect(pkg.homepage).toBe('https://github.com/jamesliu69/chat-on-steroids');
     expect(iconScript).toContain("build', 'icon.png'), pngFor(1024)");
+  });
 
+  it('materializes Electron and smoke-checks each local package', () => {
     const packageScript = readFileSync(path.join(root, 'scripts', 'package.mjs'), 'utf8');
     expect(packageScript).toContain("run(node, ['-e', \"require('electron')\"]);");
     expect(packageScript).toContain('COS_PACKAGE_ARCH: arch');
     expect(packageScript).toContain("run(node, ['scripts/smoke-packaged-runtime.mjs', ...targetArgs]);");
-    const releaseWorkflow = readFileSync(path.join(root, '.github', 'workflows', 'release.yml'), 'utf8');
-    expect(releaseWorkflow).toContain('HOME="$deb_smoke_root/home"');
-    expect(releaseWorkflow).toContain('HOME="$smoke_root/home"');
-    expect(releaseWorkflow).toContain('PATH="$launch_path"');
-    expect(releaseWorkflow).toContain('run_appimage_smoke normal "$normal_smoke_root" "$PATH" appimage-normal-gui.log');
-    expect(releaseWorkflow).toContain('run_appimage_smoke forced-fallback "$fallback_smoke_root" "$fake_bin:$PATH" appimage-fallback-gui.log');
-    expect(releaseWorkflow).toContain('CLF_DEBUG=1 timeout --signal=TERM --kill-after=5s 12s xvfb-run -a "$appimage" >"$log"');
-    expect(releaseWorkflow).toContain('CLF_DEBUG=1 timeout --signal=TERM --kill-after=5s 12s xvfb-run -a /usr/bin/chat-on-steroids');
-    expect(releaseWorkflow).toContain("grep -Fq '[info] app started' \"$log\"");
-    expect(releaseWorkflow).toContain("grep -Fq '[info] window loaded' \"$log\"");
-    expect(releaseWorkflow).toContain("test \"$(dpkg-deb --field \"$deb\" Package)\" = chat-on-steroids");
-    expect(releaseWorkflow).toContain("test \"$(dpkg-deb --field \"$deb\" Version)\" = \"$(node -p \"require('./package.json').version\")\"");
-    expect(releaseWorkflow).toContain('expected_deb_arch=amd64');
-    expect(releaseWorkflow).toContain('test -L /usr/bin/chat-on-steroids');
-    expect(releaseWorkflow).toContain('installed_executable="$(readlink -f /usr/bin/chat-on-steroids)"');
-    expect(releaseWorkflow).toContain('test -x "$installed_executable"');
-    expect(releaseWorkflow).toContain('dpkg-query -S "$installed_executable"');
-    expect(releaseWorkflow).toContain("node scripts/smoke-packaged-runtime.mjs --platform linux --arch '${{ matrix.arch }}' --root \"$(dirname \"$installed_executable\")\"");
-    expect(releaseWorkflow).toContain('node scripts/smoke-macos-gui.mjs ${{ matrix.arch }}');
+  });
 
-    const appImageSection = releaseWorkflow.slice(
-      releaseWorkflow.indexOf('      - name: Execute generated static-runtime AppImage'),
-      releaseWorkflow.indexOf('      - name: Upload package artifacts')
-    );
-    expect(appImageSection.replace(/^\s*#.*$/gm, '')).not.toContain('ELECTRON_RUN_AS_NODE');
-
+  it('documents the AppImage sandbox fallback when unprivileged namespaces are disabled', () => {
     const readme = readFileSync(path.join(root, 'README.md'), 'utf8');
     const security = readFileSync(path.join(root, 'SECURITY.md'), 'utf8');
     for (const document of [readme, security]) {
@@ -598,7 +360,6 @@ describe('cross-platform packaging targets', () => {
     const readme = readFileSync(path.join(root, 'README.md'), 'utf8');
     const nativeLicenseReadme = readFileSync(path.join(root, 'docs', 'licenses', 'native', 'README.md'), 'utf8');
     const bundledNotices = readFileSync(path.join(root, 'THIRD-PARTY-NOTICES.txt'), 'utf8');
-    const issueTemplate = yamlFile('.github/ISSUE_TEMPLATE/config.yml');
     const fork = 'https://github.com/jamesliu69/chat-on-steroids';
     const upstream = 'https://github.com/totec448-spec/chat-on-steroids';
 
@@ -612,28 +373,16 @@ describe('cross-platform packaging targets', () => {
     expect(readme).toContain(`${fork}/releases/latest`);
     expect(nativeLicenseReadme).toContain(`${fork}/releases`);
     expect(bundledNotices).toContain(`${fork}/releases`);
-    expect(issueTemplate.contact_links).toContainEqual(expect.objectContaining({
-      name: 'Security vulnerability',
-      url: `${fork}/security/advisories/new`
-    }));
     expect(readme).not.toContain(`${upstream}/releases`);
     expect(nativeLicenseReadme).not.toContain(`${upstream}/releases`);
     expect(bundledNotices).not.toContain(`${upstream}/releases`);
     expect(readme).toContain(`<a href="${upstream}">upstream project</a>`);
   });
 
-  it('refuses release-writing workflows outside this fork', () => {
-    const latestMainWorkflow = yamlFile('.github/workflows/latest-main.yml');
-    const publishWorkflow = readFileSync(path.join(root, '.github', 'workflows', 'publish.yml'), 'utf8');
-
-    expect(latestMainWorkflow.jobs.publish.if).toBe(
-      "github.repository == 'jamesliu69/chat-on-steroids' && " +
-      "github.event.workflow_run.event == 'push' && " +
-      "github.event.workflow_run.head_branch == 'main' && " +
-      'github.event.workflow_run.head_repository.full_name == github.repository && ' +
-      "github.event.workflow_run.conclusion == 'success'"
-    );
-    expect(publishWorkflow).toContain("if: github.repository == 'jamesliu69/chat-on-steroids'");
+  it('does not restore disabled publishing and release-support workflows', () => {
+    const workflows = readdirSync(path.join(root, '.github', 'workflows'));
+    const disabled = /^(canary|draft-release-notes|firefox-sign-check|latest-main|publish|release|release-checklist|verify-release)\.ya?ml$/i;
+    expect(workflows.filter((file) => disabled.test(file))).toEqual([]);
   });
 
   it('keeps the static AppImage sandbox fallback conditional and duplicate-safe', () => {
@@ -850,87 +599,15 @@ Load command 11
     })).rejects.toThrow(/refusing to assume the release is absent/);
   });
 
-  it('rejects invalid publishes before allocating the reusable six-runner build', () => {
-    const workflow = readFileSync(path.join(root, '.github', 'workflows', 'publish.yml'), 'utf8');
-    const preflight = workflow.indexOf('  preflight:');
-    const candidate = workflow.indexOf('  candidate:');
-    const publish = workflow.indexOf('  publish:');
-    expect(preflight).toBeGreaterThan(-1);
-    expect(candidate).toBeGreaterThan(preflight);
-    expect(publish).toBeGreaterThan(candidate);
-    expect(workflow.slice(preflight, candidate)).toContain('node scripts/check-release-absent.mjs');
-    expect(workflow.slice(preflight, candidate)).toContain('npm run verify:tunnel-current');
-    expect(workflow.slice(preflight, candidate)).toContain('Verify release metadata agrees');
-    expect(workflow.slice(preflight, candidate)).toContain("APP_VERSION = '([^']+)'");
-    expect(workflow.slice(preflight, candidate)).toContain('must disclose unsigned and unnotarized');
-    expect(workflow.slice(candidate, publish)).toContain('needs: preflight');
-    expect(workflow.slice(publish)).toContain('node scripts/check-release-absent.mjs');
-    expect(workflow.slice(publish).match(/npm run verify:tunnel-current/g)).toHaveLength(1);
-    expect(workflow).toContain('name: chat-on-steroids-candidate-${{ github.run_id }}');
+  it('keeps the local Windows x64 portable packaging command', () => {
+    const pkg = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'));
+    const packageScript = readFileSync(path.join(root, 'scripts', 'package.mjs'), 'utf8');
+    expect(pkg.scripts['dist:win:portable']).toBe('node scripts/package.mjs --platform win32 --arch x64 --portable');
+    expect(packageScript).toContain("...(portable ? ['portable'] : [])");
+    expect(packageScript).toMatch(/'--publish',\s*'never'/);
   });
 
-  // The Firefox add-on is signed by Mozilla only when a tag is published: AMO signs each version
-  // once, so canary builds cannot. Signing needs the AMO_JWT_* repository secrets.
-  it('signs the Firefox add-on once per published tag and attaches it with its update manifest', () => {
-    const publish = yamlFile('.github/workflows/publish.yml');
-    const sign = publish.jobs['firefox-addon'];
-    expect(sign?.needs).toBe('preflight');
-    const steps = sign.steps as Array<Record<string, any>>;
-    const script = steps.map(step => String(step.run ?? '')).join('\n');
-    const env = JSON.stringify(steps.map(step => step.env ?? {}));
-    expect(script).toContain('node scripts/write-extension-stamp.mjs');
-    expect(script).toContain('node scripts/stage-firefox-extension.mjs');
-    // Self-hosted: the add-on names its own update_url, which the default (AMO-listed) lint refuses.
-    expect(script).toMatch(/npx --yes web-ext@\d+\.\d+\.\d+ lint --source-dir \S+ --self-hosted/);
-    expect(script).toMatch(/npx --yes web-ext@\d+\.\d+\.\d+ sign --channel=unlisted/);
-    expect(script).toContain('node scripts/firefox-update-manifest.mjs');
-    expect(env).toContain('${{ secrets.AMO_JWT_ISSUER }}');
-    expect(env).toContain('${{ secrets.AMO_JWT_SECRET }}');
-    // Secrets reach web-ext through the environment, never the command line.
-    expect(script).not.toMatch(/--api-(key|secret)/);
-    expect(publish.jobs.publish.needs).toEqual(['candidate', 'firefox-addon']);
-    const publishSteps = publish.jobs.publish.steps as Array<Record<string, any>>;
-    const names = publishSteps.map(step => step.name);
-    expect(names.indexOf('Add the signed Firefox add-on')).toBeGreaterThan(names.indexOf('Re-verify the checksums'));
-    expect(names.indexOf('Add the signed Firefox add-on')).toBeLessThan(names.indexOf('Publish the release'));
-    const release = String(publishSteps.find(step => step.name === 'Publish the release')?.run);
-    expect(release).toContain('publish/Chat-On-Steroids-Firefox.xpi');
-    expect(release).toContain('publish/firefox-updates.json');
-  });
-
-  // Proves the AMO credentials and Mozilla's validation before a release depends on them, without
-  // spending a release version: it signs <app version>.<run number + 1000>, never the release number.
-  it('can check Firefox signing on demand without using up a release version', () => {
-    const check = yamlFile('.github/workflows/firefox-sign-check.yml');
-    expect(Object.keys(check.on)).toEqual(['workflow_dispatch']);
-    const steps = check.jobs.sign.steps as Array<Record<string, any>>;
-    const script = steps.map(step => String(step.run ?? '')).join('\n');
-    expect(script).toContain('node scripts/stage-firefox-extension.mjs');
-    expect(script).toMatch(/npx --yes web-ext@\d+\.\d+\.\d+ lint --source-dir \S+ --self-hosted/);
-    expect(script).toMatch(/\$\{pkg\}\.\$\(\(\s*GITHUB_RUN_NUMBER \+ 1000\s*\)\)/);
-    expect(script).toMatch(/npx --yes web-ext@\d+\.\d+\.\d+ sign --channel=unlisted/);
-    expect(script).not.toMatch(/--api-(key|secret)/);
-    expect(JSON.stringify(steps.map(step => step.env ?? {}))).toContain('${{ secrets.AMO_JWT_SECRET }}');
-    expect(check.permissions).toEqual({ contents: 'read' });
-  });
-
-  it('publishes the tested main Windows x64 portable build to a stable prerelease', () => {
-    const workflow = readFileSync(path.join(root, '.github', 'workflows', 'latest-main.yml'), 'utf8');
-
-    expect(workflow).toContain('workflow_run:');
-    expect(workflow).toContain('workflows: [CI]');
-    expect(workflow).toContain('branches: [main]');
-    expect(workflow).toContain("github.event.workflow_run.conclusion == 'success'");
-    expect(workflow).toContain('ref: ${{ github.event.workflow_run.head_sha }}');
-    expect(workflow).toContain('npm run dist:x64');
-    expect(workflow).toContain('node $builder --win portable --x64 --publish never');
-    expect(workflow).toContain('release/Chat-On-Steroids-Portable-x64.exe');
-    expect(workflow).toContain('gh release delete latest-main --cleanup-tag --yes');
-    expect(workflow).toContain('gh release create latest-main');
-    expect(workflow).toContain('--prerelease');
-    expect(workflow).toContain('--target "${{ github.event.workflow_run.head_sha }}"');
-  });
-  it('keeps version metadata aligned and validates artifacts independently of editorial release notes', () => {
+  it('keeps the app, extension, lockfile, changelog and release-note versions aligned', () => {
     const pkg = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8')) as { version: string };
     const lock = JSON.parse(readFileSync(path.join(root, 'package-lock.json'), 'utf8'));
     const manifest = JSON.parse(readFileSync(path.join(root, 'extension', 'manifest.json'), 'utf8'));
@@ -938,20 +615,20 @@ Load command 11
     const tag = `v${pkg.version}`;
     const changelog = readFileSync(path.join(root, 'CHANGELOG.md'), 'utf8');
     const notes = readFileSync(path.join(root, 'docs', 'release-notes', `${tag}.md`), 'utf8');
-    const publish = readFileSync(path.join(root, '.github', 'workflows', 'publish.yml'), 'utf8');
-    const release = readFileSync(path.join(root, '.github', 'workflows', 'release.yml'), 'utf8');
 
     expect(lock.version).toBe(pkg.version);
     expect(lock.packages?.['']?.version).toBe(pkg.version);
     expect(manifest.version).toBe(pkg.version);
     expect(versionSource.match(/APP_VERSION = '([^']+)'/)?.[1]).toBe(pkg.version);
     expect(changelog.match(/^## \[(\d+\.\d+\.\d+)\]/m)?.[1]).toBe(pkg.version);
-    expect(notes).toMatch(/^## .+$/m);
+    expect(notes.match(/^## (\d+\.\d+\.\d+)\b/m)?.[1]).toBe(pkg.version);
+  });
 
+  it('plans every desktop artifact and shared archive independently of editorial release notes', () => {
     const artifacts = [
       'Chat-On-Steroids-Setup-x64.exe',
-      'Chat-On-Steroids-Setup-arm64.exe',
       'Chat-On-Steroids-Portable-x64.exe',
+      'Chat-On-Steroids-Setup-arm64.exe',
       'Chat-On-Steroids-Portable-arm64.exe',
       'Chat-On-Steroids-macOS-x64.dmg',
       'Chat-On-Steroids-macOS-x64.zip',
@@ -962,27 +639,12 @@ Load command 11
       'Chat-On-Steroids-Linux-arm64.AppImage',
       'Chat-On-Steroids-Linux-arm64.deb',
       'Chat-On-Steroids-Extension.zip',
-      'SHA256SUMS.txt'
+      'Chat-On-Steroids-Native-Sources.tar.gz'
     ];
-    const checksumStep = release.slice(
-      release.indexOf('      - name: Create SHA-256 checksums'),
-      release.indexOf('      - name: Upload release candidate')
-    );
-    const candidateUpload = release.slice(release.indexOf('      - name: Upload release candidate'));
-    const publishStep = publish.slice(publish.indexOf('      - name: Publish the release'));
-    // A release packages every target: the plan for `all` names each artifact, and the checksum step
-    // and the candidate upload take exactly that plan.
-    expect(checksumStep).toContain('FILES: ${{ needs.plan.outputs.files }}');
-    expect(candidateUpload).toContain('release/Chat-On-Steroids-*');
-    expect(candidateUpload).toContain('release/SHA256SUMS.txt');
-    const planned = releaseTargets('all').files;
-    expect(planned).not.toContain('Chat-On-Steroids-Firefox.zip');
-    expect(checksumStep).not.toContain('Chat-On-Steroids-Firefox.zip');
-    expect(candidateUpload).not.toContain('Chat-On-Steroids-Firefox.zip');
-    expect(publishStep).not.toContain('Chat-On-Steroids-Firefox.zip');
-    for (const artifact of artifacts) {
-      expect(publishStep).toContain(artifact);
-      if (artifact !== 'SHA256SUMS.txt') expect(planned).toContain(artifact);
-    }
+    expect(releaseTargets('all').files).toEqual(artifacts);
+  });
+
+  it('includes every planned artifact in the release checksum verifier', () => {
+    expect(RELEASE_FILES).toEqual(expect.arrayContaining(releaseTargets('all').files));
   });
 });

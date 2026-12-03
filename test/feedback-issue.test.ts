@@ -1,4 +1,7 @@
+import { readFileSync } from 'node:fs';
+import { load as loadYaml } from 'js-yaml';
 import { describe, expect, it } from 'vitest';
+import { z } from 'zod';
 import { feedbackIssueUrl, operatingSystemName, MAX_ISSUE_URL } from '../src/main/feedback.js';
 
 const env = { version: '2.1.46', os: 'macOS 15.6', arch: 'arm64', extension: { present: true, version: '2.1.46' } };
@@ -99,39 +102,42 @@ describe('the operating system name', () => {
   });
 });
 
-describe('the issue forms it fills in', () => {
-  // 2026-11-01: new features come as pull requests. The repository has only the bug form, and the
-  // new-issue page points ideas to the guide instead of a form.
-  it('has only the bug form, and points ideas to the pull request guide', async () => {
-    const { readdirSync, readFileSync } = await import('node:fs');
-    expect(readdirSync('.github/ISSUE_TEMPLATE').sort()).toEqual(['bug_report.yml', 'config.yml']);
-    const config = readFileSync('.github/ISSUE_TEMPLATE/config.yml', 'utf8');
-    expect(config).toMatch(/^blank_issues_enabled: false$/m);
-    expect(config).toContain('CONTRIBUTING.md#new-features');
-    expect(readFileSync('CONTRIBUTING.md', 'utf8')).toMatch(/^## New features$/m);
+describe('feedback and reporting contracts', () => {
+  it('documents how to propose new features', () => {
+    const guide = readFileSync(new URL('../CONTRIBUTING.md', import.meta.url), 'utf8');
+    expect(guide).toMatch(/^## New features$/m);
   });
 
-  // GitHub fills a field only when the address names its id, and picks a dropdown answer only by its
-  // exact text: a renamed field or option in .github/ISSUE_TEMPLATE would silently stay empty.
-  it('names only fields and answers the repository forms really have', async () => {
-    const { readFileSync } = await import('node:fs');
-    const forms = { 'bug_report.yml': readFileSync('.github/ISSUE_TEMPLATE/bug_report.yml', 'utf8') };
+  it('directs security reports to GitHub private vulnerability reporting', () => {
+    const policy = readFileSync(new URL('../SECURITY.md', import.meta.url), 'utf8');
+    expect(policy).toContain('Please do not open a public issue or pull request for a security problem.');
+    expect(policy).toContain("Use GitHub's private vulnerability reporting");
+    expect(policy).toContain('Security → Report a vulnerability');
+  });
+
+  it('uses field IDs and exact dropdown answers from the pinned upstream bug form', () => {
+    // GitHub 依欄位 ID 與選項原文預填；此處比對固定的上游快照，不查詢遠端。
+    const fixture = readFileSync(new URL('./fixtures/upstream-bug-report.yml', import.meta.url), 'utf8');
+    const form = z.object({
+      body: z.array(z.object({
+        id: z.string().optional(),
+        type: z.string(),
+        attributes: z.object({ options: z.array(z.unknown()).optional() })
+      }))
+    }).parse(loadYaml(fixture));
     const reports = [
       feedbackIssueUrl({ kind: 'bug', what: 'x', steps: 's', frequency: 'Every time' }, env),
       feedbackIssueUrl({ kind: 'bug', what: 'x', frequency: 'Sometimes' }, { ...env, arch: 'x64', extension: { present: true, version: '1' } }),
       feedbackIssueUrl({ kind: 'bug', what: 'x', frequency: 'It happened once' }, { ...env, arch: 'ia32', extension: { present: false, version: null } })
     ];
     for (const { url } of reports) {
-      const fields = new URL(url).searchParams;
-      const form = forms[fields.get('template') as keyof typeof forms];
-      expect(form, fields.get('template')!).toBeTruthy();
-      for (const [name, value] of fields) {
+      const params = new URL(url).searchParams;
+      expect(params.get('template')).toBe('bug_report.yml');
+      for (const [name, value] of params) {
         if (name === 'template' || name === 'title') continue;
-        expect(form, name).toMatch(new RegExp(`\\n\\s+id: ${name}\\n`));
-        const block = form.slice(form.search(new RegExp(`\\n\\s+id: ${name}\\n`)));
-        // A dropdown's answer must be one of its options, word for word.
-        const field = block.split(/\n {2}- type:/)[0]!;
-        if (/^\s*options:/m.test(field)) expect(field, name).toContain(`- "${value}"`);
+        const field = form.body.find(({ id }) => id === name);
+        expect(field, name).toBeDefined();
+        if (field?.type === 'dropdown') expect(field.attributes.options, name).toContain(value);
       }
     }
   });

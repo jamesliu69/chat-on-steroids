@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readdirSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 // @ts-expect-error The planner is a plain Node script without type declarations.
 import { optedOut, planFailFirst, runnerForFailFirst } from '../scripts/pr-fail-first.mjs';
@@ -6,13 +6,13 @@ import { optedOut, planFailFirst, runnerForFailFirst } from '../scripts/pr-fail-
 const plan = planFailFirst as (nameStatus: string) => { tests: string[]; restore: string[]; remove: string[] };
 const runner = runnerForFailFirst as (nameStatus: string) => string;
 
-describe('fail-first proof plan', () => {
-  it('bounds the workflow runner to the three named hosted platforms', () => {
-    const workflow = readFileSync(new URL('../.github/workflows/pr-checklist.yml', import.meta.url), 'utf8');
-    expect(workflow).toContain("runs-on: ${{ needs.fail-first-platform.outputs.runner == 'windows-2025' && 'windows-2025' || needs.fail-first-platform.outputs.runner == 'macos-15' && 'macos-15' || 'ubuntu-24.04' }}");
-    expect(workflow).not.toContain('runs-on: ${{ needs.fail-first-platform.outputs.runner }}');
-  });
+it('does not ship the retired issue and PR workflows in this fork', () => {
+  // 此 fork 在 0d00f50a 移除了這些工作流程，但保留對應腳本供測試。
+  const workflows = readdirSync(new URL('../.github/workflows/', import.meta.url));
+  expect(workflows.filter(name => /^(issue-version|pr-checklist|pr-not-ready|needs-info|pr-triage|similar-issues|waiting-prs|weekly-digest|welcome)\.ya?ml$/i.test(name))).toEqual([]);
+});
 
+describe('fail-first proof plan', () => {
   it.each(['windows-capture', 'computer', 'computer-own-windows', 'computer-windows-input'])(
     'runs changed %s native tests on Windows instead of treating skipped Linux tests as proof', name => {
       expect(runner(`M\ttest/${name}.test.ts`)).toBe('windows-2025');

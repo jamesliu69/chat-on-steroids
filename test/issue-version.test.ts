@@ -1,5 +1,7 @@
 import { readFileSync } from 'node:fs';
+import { load as loadYaml } from 'js-yaml';
 import { expect, it } from 'vitest';
+import { z } from 'zod';
 // @ts-expect-error The check is a plain Node script without type declarations.
 import { appVersionField as field, CLOSE_COMMENT, hasVersionNumber as numbered, LABEL, versionDecision as decide } from '../scripts/issue-version.mjs';
 
@@ -49,10 +51,8 @@ it('leaves maintainers, other forms and reports a maintainer reopened alone', ()
 it('tells the reporter where the number is and that an edit reopens the issue', () => {
   expect(CLOSE_COMMENT).toContain('Settings → Activity');
   expect(CLOSE_COMMENT).toContain('reopens by itself');
-  expect(readFileSync('.github/ISSUE_TEMPLATE/bug_report.yml', 'utf8')).toContain('"latest" is not accepted');
-  const workflow = readFileSync('.github/workflows/issue-version.yml', 'utf8');
-  expect(workflow).toContain('types: [opened, edited]');
-  expect(workflow).toContain('node scripts/issue-version.mjs');
+  const form = readFileSync(new URL('./fixtures/upstream-bug-report.yml', import.meta.url), 'utf8');
+  expect(form).toContain('"latest" is not accepted');
 });
 
 // 2026-10-15, user: reports opened from now on need the diagnostics report and a check on the
@@ -117,9 +117,16 @@ it('tells the reporter exactly where each missing part comes from', () => {
   expect(text).toContain('Diagnostics report');
   expect(text).toContain('latest release');
   expect(text).toContain('reopens by itself');
-  const form = readFileSync('.github/ISSUE_TEMPLATE/bug_report.yml', 'utf8');
-  expect(form).toMatch(/id: diagnostics[\s\S]*?required: true/);
-  expect(form).toMatch(/id: latest[\s\S]*?I reproduced this on the latest release[\s\S]*?required: true/);
+  const fixture = readFileSync(new URL('./fixtures/upstream-bug-report.yml', import.meta.url), 'utf8');
+  const form = z.object({ body: z.array(z.object({
+    id: z.string().optional(),
+    validations: z.object({ required: z.boolean() }).optional(),
+    attributes: z.object({ options: z.array(z.unknown()).optional() }).optional()
+  })) }).parse(loadYaml(fixture));
+  expect(form.body.find(field => field.id === 'diagnostics')?.validations?.required).toBe(true);
+  const options = form.body.find(field => field.id === 'latest')?.attributes?.options;
+  expect(z.array(z.object({ label: z.string(), required: z.boolean().optional() })).parse(options))
+    .toContainEqual({ label: 'I reproduced this on the latest release', required: true });
 });
 
 // #1643 (2026-10-18): a careful bug report written without the bug form (no "### App version" field)

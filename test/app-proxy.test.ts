@@ -45,36 +45,50 @@ it('keeps endpoints the system reaches directly out of the proxy', () => {
 
 it.skipIf(!builtIn)('routes fetch through the proxy, skips direct endpoints, and goes back to direct', async () => {
   const target = http.createServer((_req, res) => res.end('reached'));
-  const tunnels: string[] = [];
-  const proxy = http.createServer((_req, res) => res.end('plain'));
+  await new Promise<void>(resolve => target.listen(0, '127.0.0.1', resolve));
+  const targetPort = (target.address() as AddressInfo).port;
+  const proxyRequests: string[] = [];
+  // 從 absolute-form GET 記錄 host:port，略過全域代理，只把路徑和查詢字串轉送至本機目標。
+  const proxy = http.createServer((req, res) => {
+    const url = URL.parse(req.url ?? '');
+    if (req.method !== 'GET' || url?.protocol !== 'http:') {
+      res.writeHead(400).end();
+      return;
+    }
+    proxyRequests.push(url.host);
+    http.get({ hostname: '127.0.0.1', port: targetPort, path: url.pathname + url.search, agent: false }, upstream => {
+      res.writeHead(upstream.statusCode ?? 502);
+      upstream.pipe(res);
+    }).on('error', () => res.writeHead(502).end());
+  });
+  // CONNECT 也記錄 host:port，並將隧道接到同一個本機目標。
   proxy.on('connect', (req, socket) => {
-    tunnels.push(String(req.url));
+    proxyRequests.push(req.url ?? '');
     // Every tunnel leads to the local target, whatever host was asked for.
-    const upstream = net.connect((target.address() as AddressInfo).port, '127.0.0.1', () => {
+    const upstream = net.connect(targetPort, '127.0.0.1', () => {
       socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
       upstream.pipe(socket); socket.pipe(upstream);
     });
     upstream.on('error', () => socket.destroy());
   });
-  await new Promise<void>(resolve => target.listen(0, '127.0.0.1', resolve));
   await new Promise<void>(resolve => proxy.listen(0, '127.0.0.1', resolve));
   const proxyPort = (proxy.address() as AddressInfo).port;
-  const targetPort = (target.address() as AddressInfo).port;
   vi.spyOn(logger, 'logInfo').mockImplementation(() => undefined);
   try {
     const resolve = async (url: string) => url.includes('provider.invalid') ? 'DIRECT' : `PROXY 127.0.0.1:${proxyPort}`;
-    await applyAppProxy(resolve, ['http://provider.invalid:9/v1'], {});
+    const providerUrl = `http://provider.invalid:${targetPort}/v1`;
+    await applyAppProxy(resolve, [providerUrl], {});
 
     expect(await (await fetch(`http://updates.invalid:${targetPort}/`, { signal: AbortSignal.timeout(5000) })).text()).toBe('reached');
-    expect(tunnels).toEqual([`updates.invalid:${targetPort}`]);
+    expect(proxyRequests).toEqual([`updates.invalid:${targetPort}`]);
     // Local servers and an endpoint the system reaches directly never see the proxy.
     expect(await (await fetch(`http://127.0.0.1:${targetPort}/`)).text()).toBe('reached');
-    await fetch('http://provider.invalid:9/', { signal: AbortSignal.timeout(5000) }).catch(() => null);
-    expect(tunnels).toHaveLength(1);
+    await fetch(providerUrl, { signal: AbortSignal.timeout(5000) }).catch(() => null);
+    expect(proxyRequests).toHaveLength(1);
 
     await applyAppProxy(async () => 'DIRECT', [], {});
     await fetch(`http://updates.invalid:${targetPort}/`, { signal: AbortSignal.timeout(5000) }).catch(() => null);
-    expect(tunnels).toHaveLength(1);
+    expect(proxyRequests).toHaveLength(1);
   } finally {
     await new Promise(resolve => proxy.close(resolve));
     await new Promise(resolve => target.close(resolve));

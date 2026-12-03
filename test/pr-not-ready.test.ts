@@ -1,4 +1,3 @@
-import { readFileSync } from 'node:fs';
 import { expect, it } from 'vitest';
 // @ts-expect-error The bot is a plain Node script without type declarations.
 import { NOT_READY_LABEL, NOT_READY_SINCE, notReadyDecision as decide, NOT_READY_COMMENT, NOT_READY_COMMENT_UNDRAFTED, applyNotReady as apply } from '../scripts/pr-not-ready.mjs';
@@ -29,13 +28,8 @@ it('drops its label once the author marked the PR ready and it passed', () => {
   expect(notReadyDecision(pr({ draft: true, labels: [{ name: NOT_READY_LABEL }] }), 'success')).toBe('none');
 });
 
-it('tells the author what to do and runs only from the base repository after CI and the checklist', () => {
+it('tells the author to mark the PR ready for review', () => {
   expect(NOT_READY_COMMENT).toContain('Ready for review');
-  const workflow = readFileSync('.github/workflows/pr-not-ready.yml', 'utf8');
-  expect(workflow).toContain('workflow_run');
-  expect(workflow).toContain('workflows: [CI, PR checklist]');
-  // Never runs the PR's own code with a write token.
-  expect(workflow).not.toMatch(/ref:\s*\$\{\{\s*github\.event\.workflow_run\.head/);
 });
 
 type Call = { path: string; init?: { method?: string; body?: string } };
@@ -140,15 +134,12 @@ it('reads every page of check runs before clearing the label', async () => {
   expect(paged.calls.some(call => call.init?.method === 'DELETE')).toBe(false);
 });
 
-it('converts with the optional draft token, since the workflow token never may', async () => {
+it('uses the optional draft client for conversion and the regular client for labels and comments', async () => {
   const labels = fake({});
   const drafts = fake({ '/graphql': { data: { convertPullRequestToDraft: { pullRequest: { isDraft: true } } } } });
   expect(await (apply as any)(labels.request, input('draft'), drafts.request)).toBe('draft');
   expect(drafts.calls.map(call => call.path)).toEqual(['/graphql']);
   expect(labels.calls.map(call => call.path)).toEqual(['/repos/o/r/issues/7/labels', '/repos/o/r/issues/7/comments']);
-  const workflow = readFileSync('.github/workflows/pr-not-ready.yml', 'utf8');
-  expect(workflow).toContain('DRAFT_TOKEN: ${{ secrets.PR_DRAFT_TOKEN }}');
-  expect(workflow).not.toMatch(/contents:\s*write/);
 });
 
 // Live 2026-10-16, #1558: CI and the checklist failed one after the other, each run reached the
