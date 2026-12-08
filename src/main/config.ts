@@ -112,7 +112,8 @@ const DEFAULT_SESSIONS: SessionSettings = {
   // produce: the red line would move the first time anyone opened the panel and saved.
   limitTokens: Math.round((DEFAULT_CONTEXT_WINDOW * 4) / 3),
   storageLimitGiB: DEFAULT_RECORDING_STORAGE_GIB,
-  checkWebChatTitles: false
+  checkWebChatTitles: false,
+  renameWebChatTitles: false
 };
 
 /**
@@ -505,6 +506,7 @@ const configSchema = z.object({
         .default(DEFAULT_SESSIONS.advisoryTokens),
       limitTokens: z.number().int().min(10_000).max(4_000_000).optional().default(DEFAULT_SESSIONS.limitTokens),
       storageLimitGiB: recordingStorageLimit.catch(DEFAULT_RECORDING_STORAGE_GIB),
+      renameWebChatTitles: z.boolean().default(false).catch(false),
       checkWebChatTitles: z.boolean().default(false).catch(() => {
         logWarn('config: repaired invalid Web title check setting (defaulted to off)');
         return false;
@@ -514,7 +516,7 @@ const configSchema = z.object({
     // headless server applies its explicit recording-off choice after parsing.
     .transform((sessions) => ({ ...sessions, record: true, retainDays: 0 }))
     .optional()
-    .default({ ...DEFAULT_SESSIONS, storageLimitGiB: DEFAULT_RECORDING_STORAGE_GIB, checkWebChatTitles: false }),
+    .default({ ...DEFAULT_SESSIONS, storageLimitGiB: DEFAULT_RECORDING_STORAGE_GIB, checkWebChatTitles: false, renameWebChatTitles: false }),
   compaction: z
     .object({
       auto: z.boolean().optional().default(DEFAULT_COMPACTION.auto),
