@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 // @ts-expect-error 發行目標規劃腳本直接由 Node 執行，沒有 TypeScript 宣告。
-import { releaseTargets } from '../scripts/release-targets.mjs';
+import { releaseTargets, verifyShards } from '../scripts/release-targets.mjs';
 
 // 使用腳本的絕對路徑，讓 CLI 測試可從儲存庫以外的目錄執行。
 const script = fileURLToPath(new URL('../scripts/release-targets.mjs', import.meta.url));
@@ -65,7 +65,7 @@ describe('release targets', () => {
     expect(result.status, result.stderr).toBe(0);
     expect(result.stderr).toBe('');
     const { include, files } = releaseTargets(selection);
-    expect(result.stdout).toBe(`include=${JSON.stringify(include)}\nfiles=${files.join(' ')}\n`);
+    expect(result.stdout).toBe(`include=${JSON.stringify(include)}\nverify=${JSON.stringify(verifyShards(selection))}\nfiles=${files.join(' ')}\n`);
     expect(readFileSync(outputPath, 'utf8')).toBe(`existing=value\n${result.stdout}`);
   });
 
